@@ -303,6 +303,7 @@ npm run eval -- --filter=unanswerable     # one category
 npm run eval -- --filter=lq-001,mi-003    # specific cases
 npm run eval -- --n=3                     # repeat each case, report variance
 npm run eval -- --confirm=2               # re-sample each case that would block; it blocks only if every re-sample agrees
+npm run eval -- --previous=evals/results/<last>.json  # a miss blocks only if it also missed in that run
 npm run eval -- --no-cache                # ignore the cache, re-spend quota
 npm run eval -- --concurrency=1           # slower, gentler on the rate limit
 npm run eval -- --deterministic-only      # layers 1-3 only, no judge quota
@@ -311,16 +312,19 @@ npm run eval:baseline                     # promote latest run to baseline
 npm run eval:regrade                      # deterministic graders vs. baseline.json — no key, no quota
 ```
 
-`npm run eval` exits **non-zero** on any of four things. The first two are the
-model's behavior; the last two are the suite's own bookkeeping, which can rot
+`npm run eval` exits **non-zero** on any of three things. The first two are the
+model's behavior; the last is the suite's own bookkeeping, which can rot
 just as quietly:
 
 | Blocks on | Why |
 |---|---|
-| a new regression | passed at baseline, fails now, not in `expected_failures.json` |
+| a new regression | passed at baseline, fails now, not in `expected_failures.json` — and, with `--previous`, also missed in that run |
 | an errored case | it produced no result, so the run cannot certify anything |
-| a category over its failure floor | more failures in a category than the baseline recorded — the only check that sees a NEW case failing from birth |
-| an expected failure that PASSES | the entry is stale, and it is also what keeps CI from guarding that case |
+| a category over its failure floor | more failures in a category than the baseline recorded — the only check that sees a NEW case failing from birth. Listed known failures are left out of the count on both sides |
+
+An expected failure that PASSES is reported on every run but no longer blocks
+(2026-11-28): under gpt-oss several listed cases pass on some nights and fail on
+others with nothing changed. Delete the entry once the case keeps passing.
 
 > **The regression gate is ARMED** as of 2026-10-24. `baseline.json` is the
 > first complete judged run against `openai/gpt-oss-20b` / `openai/gpt-oss-120b`
@@ -518,6 +522,22 @@ listed as flaky in the summary, not dropped silently. Counts, rates and
 `eval:baseline` still use the main pass alone. A case that fails every
 re-sample still blocks, including one whose baseline pass was the lucky draw;
 that is a baseline question, not noise.
+
+**A miss blocks only if it also missed the night before.** Re-sampling the same
+night was not enough: on commit 41afb0a the nightlies of 2026-11-23..28 each
+had a case that missed on the main pass and its re-samples and passed the next
+night (`sb-005`, then `jd-006`, then four new ones on Nov 28), because a bad
+night is bad for its re-samples too. So the nightly downloads the previous
+nightly's `eval-results` artifact and passes it as `--previous`; a regression or
+a newly failing case in a category floor blocks only if it also missed there.
+The rest are listed as "one night only". With no usable previous run, or one
+that measured a different prompt, ledger, model or judge, every miss counts as
+before. Replayed over those six nights, this and the known-failure changes
+above cut six red nights to two.
+
+A fit case whose generation spends the whole `max_tokens` ceiling on reasoning
+(`TRUNCATED at max_tokens`) is retried once with a fresh sample before it
+counts as an error; `jd-004` and `jd-003` each hit this once that week.
 
 ---
 

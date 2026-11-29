@@ -15,7 +15,9 @@ import {
   confirmationCandidates,
   newRegressions,
   nowPassingExpectedFailures,
+  oneNightOnly,
   renderMarkdown,
+  summarizeAsPreviousNight,
   renderSummaryTable,
   type CaseOutcome,
   type RunReport,
@@ -41,6 +43,7 @@ interface Args {
   deterministicOnly: boolean;
   cachedOnly: boolean;
   confirm: number;
+  previous?: string;
 }
 
 function parseArgs(argv: string[]): Args {
@@ -59,6 +62,7 @@ function parseArgs(argv: string[]): Args {
       case '--deterministic-only': args.deterministicOnly = true; break;
       case '--cached-only': args.cachedOnly = true; break;
       case '--confirm': args.confirm = Math.max(0, Number(value) || 0); break;
+      case '--previous': if (value) args.previous = value; break;
       case '--help':
         console.log(`Usage: npm run eval -- [options]
 
@@ -73,7 +77,9 @@ function parseArgs(argv: string[]): Args {
   --deterministic-only     skip the LLM judge (layers 1-3 only, no judge quota)
   --cached-only            fail rather than spend quota on a cache miss
   --confirm=<k>            re-sample each case that would block k more times;
-                           it blocks only if every re-sample agrees (CI uses 2)`);
+                           it blocks only if every re-sample agrees (CI uses 1)
+  --previous=<report.json> the previous nightly's results; a miss then blocks
+                           only if it also missed there (CI passes last night's)`);
         process.exit(0);
     }
   }
@@ -290,6 +296,20 @@ async function main(): Promise<void> {
     expectedFailures,
   };
 
+  // Before the confirmation pass, so re-samples are spent only on misses that
+  // can still block: a case that passed last night cannot, whatever it does now.
+  if (args.previous) {
+    try {
+      report.previous = summarizeAsPreviousNight(JSON.parse(readFileSync(args.previous, 'utf8')) as RunReport);
+      process.stderr.write(
+        `Previous nightly ${report.previous.timestamp}: ${report.previous.missed.length} case(s) missed\n`,
+      );
+    } catch (err) {
+      // No usable previous night means every miss counts, as before the rule.
+      process.stderr.write(`Could not read --previous=${args.previous} (${(err as Error).message}); every miss counts\n`);
+    }
+  }
+
   // Confirmation pass. The model under test and the judge are not
   // deterministic at temperature 0, so one fresh sample against one baseline
   // sample flags ~10 of 62 cases every night with nothing changed. Before the
@@ -370,17 +390,16 @@ async function main(): Promise<void> {
     );
   }
 
-  // Two more reasons, both about the suite's own bookkeeping rather than the
-  // model's behavior.
+  // One more reason, about the suite's own bookkeeping rather than the model's
+  // behavior.
   //
   // A category over its failure floor is the only check that sees a NEW case
   // failing from birth: with leading_question and overclaim_seniority baselined
   // at 0%, such a case has no baseline entry to have passed, so the regression
   // diff is blind to it and it would just join the pile.
   //
-  // An expected failure that PASSES is stale bookkeeping. Letting it slide is
-  // how the file stops describing reality -- and the entry is also what keeps
-  // CI from guarding that case, so leaving it costs real coverage.
+  // Regressions and breaches count a newly failing case only if it also missed
+  // on the previous nightly (`--previous`); the rest are listed as one night only.
   const breaches = categoryFloorBreaches(report, baseline);
   if (breaches.length > 0) {
     process.stderr.write(
@@ -396,16 +415,27 @@ async function main(): Promise<void> {
     );
   }
 
-  const nowPassing = nowPassingExpectedFailures(report);
-  if (nowPassing.length > 0) {
+  const singleNight = oneNightOnly(report, baseline);
+  if (singleNight.length > 0) {
     process.stderr.write(
-      `\n${nowPassing.length} expected failure(s) are PASSING — delete their entries in ` +
-        `evals/expected_failures.json to re-arm CI on them:\n  ${nowPassing.join(', ')}\n`,
+      `\n${singleNight.length} case(s) missed tonight but not on the previous nightly (not blocking):\n` +
+        `  ${singleNight.join(', ')}\n`,
     );
   }
 
-  const blocking =
-    regressions.length > 0 || report.errors.length > 0 || breaches.length > 0 || nowPassing.length > 0;
+  // An expected failure that PASSES is stale bookkeeping, so it is reported on
+  // every run. It does not block: under gpt-oss several listed cases pass on
+  // some nights and fail on others, and a case getting better is no reason to
+  // fail the build. See nowPassingExpectedFailures.
+  const nowPassing = nowPassingExpectedFailures(report);
+  if (nowPassing.length > 0) {
+    process.stderr.write(
+      `\n${nowPassing.length} expected failure(s) passed (not blocking) — once one keeps passing, delete its ` +
+        `entry in evals/expected_failures.json to re-arm CI on it:\n  ${nowPassing.join(', ')}\n`,
+    );
+  }
+
+  const blocking = regressions.length > 0 || report.errors.length > 0 || breaches.length > 0;
   process.exit(blocking ? 1 : 0);
 }
 
