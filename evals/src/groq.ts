@@ -239,6 +239,7 @@ export async function complete(params: CompletionParams, options: CompleteOption
   const maxRetries = options.maxRetries ?? 10;
   const callStarted = Date.now();
   let lastReason = 'unknown';
+  let retriedTruncation = false;
 
   // Retrying is only worth it while the deadline leaves room to actually wait.
   // Failing one case keeps the other 60 results; blocking the run keeps none.
@@ -311,6 +312,17 @@ export async function complete(params: CompletionParams, options: CompleteOption
     lastReason = `HTTP ${response.status}: ${summarizeError(body)}`;
     if (!retryable) {
       const hint = truncatedJsonHint(response.status, body, params);
+      // One exception, once: a generation that spent the whole max_tokens
+      // ceiling on reasoning. The same request usually fits on the next sample
+      // -- jd-004 (2026-11-25) and jd-003 (2026-11-28) each hit this once at
+      // 4000 and passed on the other nights -- and an errored case makes the
+      // whole run INCOMPLETE. A second truncation still fails, with the hint.
+      if (hint.startsWith('TRUNCATED') && !retriedTruncation) {
+        retriedTruncation = true;
+        lastReason = `${hint.split(':')[0]}, retrying once with a fresh sample`;
+        await retryOrGiveUp(attempt, backoffDelay(attempt));
+        continue;
+      }
       throw new Error(`Groq request failed, not retryable — ${hint ? `${hint} — ` : ''}${lastReason}`);
     }
 

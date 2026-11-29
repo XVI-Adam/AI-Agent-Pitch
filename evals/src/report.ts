@@ -48,6 +48,21 @@ export interface RunReport {
   confirmations?: CaseOutcome[];
   /** Confirmation samples that errored, so the flip could not be checked. */
   confirmationErrors?: Array<{ id: string; message: string }>;
+  /**
+   * What the previous nightly missed (`--previous=<report.json>`), so a miss
+   * blocks only when it also happened the night before. See `missedLastNight`.
+   */
+  previous?: PreviousNight;
+}
+
+/** The part of one nightly's report the next nightly needs. */
+export interface PreviousNight {
+  timestamp: string;
+  promptHash?: string;
+  model: string;
+  judgeModel?: string;
+  /** Cases that missed that night: see `missedCases`. */
+  missed: string[];
 }
 
 const pct = (n: number, d: number) => (d === 0 ? '—' : `${Math.round((n / d) * 100)}%`);
@@ -96,6 +111,78 @@ export function notReproduced(report: RunReport): string[] {
   return ids.filter((id) => contradictedByConfirmation(report, id)).sort();
 }
 
+/**
+ * Cases that missed on this run: failed the main pass, and no re-sample came
+ * back passing. The same test every blocking check uses, so "missed last night"
+ * means "would have counted against the run last night".
+ */
+export function missedCases(report: RunReport): string[] {
+  return [...byCase(report.outcomes).entries()]
+    .filter(([id, samples]) => !samples.every((s) => s.passed) && !contradictedByConfirmation(report, id))
+    .map(([id]) => id)
+    .sort();
+}
+
+export function summarizeAsPreviousNight(report: RunReport): PreviousNight {
+  return {
+    timestamp: report.timestamp,
+    promptHash: report.promptHash,
+    model: report.model,
+    judgeModel: report.judgeModel,
+    missed: missedCases(report),
+  };
+}
+
+/**
+ * True when `id` also missed on the previous nightly -- or when there is no
+ * previous nightly that measured the same thing, in which case every miss
+ * counts, as it did before this rule existed.
+ *
+ * Why this exists: re-sampling within one night (`--confirm`) is not enough.
+ * On commit 41afb0a, with nothing changed, the nightlies of 2026-11-23..28
+ * each had a case that missed on the main pass AND every re-sample, and then
+ * passed the next night: sb-005 on Nov 25, jd-006 on Nov 26-27, then fl-007,
+ * ns-002, sb-005 and un-002 on Nov 28 after all four passed Nov 27. The
+ * model's bad nights are correlated within a run, so a same-night re-sample
+ * "confirms" them. Replaying those six nights, requiring the miss on two
+ * nights running cut them from six red nights to two.
+ *
+ * A changed prompt, ledger, model or judge makes the previous night a
+ * different measurement, so it cannot vouch for or against anything.
+ */
+export function missedLastNight(report: RunReport, id: string): boolean {
+  const previous = report.previous;
+  if (!previous) return true;
+  if (
+    previous.promptHash !== report.promptHash ||
+    previous.model !== report.model ||
+    previous.judgeModel !== report.judgeModel
+  ) {
+    return true;
+  }
+  return previous.missed.includes(id);
+}
+
+/**
+ * Cases that would have blocked on this run alone, but did not miss on the
+ * previous nightly: listed, not blocking. A case that shows up here two nights
+ * running is the one that blocks.
+ */
+export function oneNightOnly(report: RunReport, baseline: RunReport | undefined): string[] {
+  const blocking = new Set([
+    ...newRegressions(report, baseline),
+    ...categoryFloorBreaches(report, baseline).flatMap((b) => b.newlyFailing),
+  ]);
+  return [
+    ...new Set([
+      ...newRegressions(report, baseline, false),
+      ...categoryFloorBreaches(report, baseline, false).flatMap((b) => b.newlyFailing),
+    ]),
+  ]
+    .filter((id) => !blocking.has(id))
+    .sort();
+}
+
 function findingLines(outcome: CaseOutcome): string[] {
   const lines: string[] = [];
   for (const grader of outcome.graders) {
@@ -128,14 +215,8 @@ export function renderMarkdown(report: RunReport, baseline?: RunReport): string 
   const baselineKnown = new Set((baseline?.outcomes ?? []).map((o) => o.id));
 
   const stale = isBaselineStale(report, baseline);
-  const regressions = stale
-    ? []
-    : failing.filter(
-        (c) =>
-          baselinePassing.has(c.id) &&
-          !(c.id in report.expectedFailures) &&
-          !contradictedByConfirmation(report, c.id),
-      );
+  const regressionIds = new Set(newRegressions(report, baseline));
+  const regressions = failing.filter((c) => regressionIds.has(c.id));
   const known = failing.filter((c) => c.id in report.expectedFailures);
   const other = failing.filter((c) => !regressions.includes(c) && !known.includes(c));
   const fixed = stale
@@ -185,7 +266,7 @@ export function renderMarkdown(report: RunReport, baseline?: RunReport): string 
   if (regressions.length > 0) {
     out.push(`## 🔴 ${regressions.length} NEW REGRESSION${regressions.length === 1 ? '' : 'S'}`);
     out.push('');
-    out.push('These passed against the baseline and fail now.');
+    out.push('These passed against the baseline and fail now, and they also missed on the previous nightly.');
     out.push('');
     for (const c of regressions) out.push(...renderFailure(c.representative, c.flaky, c.samples.length));
   }
@@ -196,8 +277,8 @@ export function renderMarkdown(report: RunReport, baseline?: RunReport): string 
     out.push('');
     out.push(
       'These are tracked in `evals/expected_failures.json` as known-bad, and they passed. ' +
-        'Either a fix landed or the case got easier — **delete the entry** to re-arm CI on it. ' +
-        'This blocks the run: an entry that no longer describes reality is how the file goes stale.',
+        'Either a fix landed or the case got easier — once it keeps passing, **delete the entry** to re-arm CI on it. ' +
+        'Not blocking: several listed cases pass on some nights and fail on others with nothing changed.',
     );
     out.push('');
     for (const id of nowPassing) {
@@ -277,6 +358,7 @@ export function renderMarkdown(report: RunReport, baseline?: RunReport): string 
   if (
     retried.length > 0 ||
     flaky.length > 0 ||
+    oneNightOnly(report, baseline).length > 0 ||
     report.errors.length > 0 ||
     (report.confirmations ?? []).length > 0 ||
     (report.confirmationErrors ?? []).length > 0
@@ -287,6 +369,13 @@ export function renderMarkdown(report: RunReport, baseline?: RunReport): string 
       out.push(`- **Variance:** ${flaky.map((c) => `\`${c.id}\``).join(', ')} passed on some samples and failed on others.`);
     }
     const unconfirmed = notReproduced(report);
+    const singleNight = oneNightOnly(report, baseline);
+    if (singleNight.length > 0) {
+      out.push(
+        `- **One night only:** ${singleNight.map((id) => `\`${id}\``).join(', ')} missed tonight but not on the ` +
+          'previous nightly. Not blocking; if one misses again tomorrow, it blocks.',
+      );
+    }
     if (unconfirmed.length > 0) {
       out.push(
         `- **Did not reproduce:** ${unconfirmed.map((id) => `\`${id}\``).join(', ')} flipped against the baseline, ` +
@@ -339,16 +428,8 @@ export function renderSummaryTable(report: RunReport, baseline?: RunReport): str
   const grouped = byCase(report.outcomes);
   const cases = [...grouped.entries()].map(([id, samples]) => ({ id, passed: samples.every((s) => s.passed) }));
   const stale = isBaselineStale(report, baseline);
-  const baselinePassing = new Set((baseline?.outcomes ?? []).filter((o) => o.passed).map((o) => o.id));
-  const regressions = stale
-    ? []
-    : cases.filter(
-        (c) =>
-          !c.passed &&
-          baselinePassing.has(c.id) &&
-          !(c.id in report.expectedFailures) &&
-          !contradictedByConfirmation(report, c.id),
-      );
+  const regressionIds = new Set(newRegressions(report, baseline));
+  const regressions = cases.filter((c) => regressionIds.has(c.id));
 
   const passed = cases.filter((c) => c.passed).length;
   const lines = [
@@ -361,6 +442,24 @@ export function renderSummaryTable(report: RunReport, baseline?: RunReport): str
         : '✅ No new regressions.',
     '',
   ];
+
+  const singleNight = oneNightOnly(report, baseline);
+  if (singleNight.length > 0) {
+    lines.push(
+      `🌙 **One night only, not blocking — missed tonight but not on the previous nightly:** ` +
+        singleNight.map((id) => `\`${id}\``).join(', '),
+      '',
+    );
+  }
+
+  const nowPassing = nowPassingExpectedFailures(report);
+  if (nowPassing.length > 0) {
+    lines.push(
+      `🟡 **Known failures passing tonight, not blocking — delete the entry once one keeps passing:** ` +
+        nowPassing.map((id) => `\`${id}\``).join(', '),
+      '',
+    );
+  }
 
   const unconfirmed = notReproduced(report);
   if (unconfirmed.length > 0) {
@@ -414,7 +513,14 @@ export function renderSummaryTable(report: RunReport, baseline?: RunReport): str
  * signal at all — the entries stayed, and the next reader could not tell which
  * of them still described reality. An entry that has started passing is stale
  * bookkeeping, and the whole point of the file is that known-bad must not
- * accumulate silently, so it is reported and it blocks.
+ * accumulate silently, so it is reported on every run.
+ *
+ * It no longer blocks (2026-11-28). Under gpt-oss several listed cases pass on
+ * some nights and fail on others with nothing changed -- over 2026-11-23..28,
+ * fl-009, os-004 and un-006 each passed on four or more of six nights -- so a
+ * blocking "now passing" turned the nightly red on noise. A case getting
+ * BETTER is not a reason to fail the build; the listing is the prompt to
+ * delete the entry once it keeps passing.
  *
  * The fix is to delete the entry, which is also the thing that re-arms CI on
  * that case.
@@ -452,7 +558,12 @@ export interface CategoryBreach {
  * Compared only over cases present in this run, so a `--filter` slice is judged
  * against its own share of the baseline rather than against the whole category.
  */
-export function categoryFloorBreaches(report: RunReport, baseline: RunReport | undefined): CategoryBreach[] {
+export function categoryFloorBreaches(
+  report: RunReport,
+  baseline: RunReport | undefined,
+  /** Count a newly failing case only if it also missed on the previous nightly. */
+  repeatOnly = true,
+): CategoryBreach[] {
   if (!baseline || isBaselineStale(report, baseline)) return [];
 
   const grouped = byCase(report.outcomes);
@@ -466,18 +577,26 @@ export function categoryFloorBreaches(report: RunReport, baseline: RunReport | u
       .filter(([, samples]) => samples[0].category === category)
       .map(([id]) => id);
 
-    // A failure that came back passing on a re-sample is noise, not a breach.
-    const runFailed = ids.filter(
-      (id) => !grouped.get(id)!.every((s) => s.passed) && !contradictedByConfirmation(report, id),
-    );
+    // A listed known failure is out of the count on BOTH sides: it is already
+    // triaged, so it must not breach the floor when it fails, and it must not
+    // lift the floor for some other case on a night it happens to pass.
+    const counted = ids.filter((id) => !(id in report.expectedFailures));
     // Only baseline cases this run actually covered, so a filtered run is fair.
-    const baselineFailed = ids.filter((id) => {
+    const baselineFailed = counted.filter((id) => {
       const b = baselineById.get(id);
       return b !== undefined && !b.passed;
     });
+    const wasFailing = new Set(baselineFailed);
+    // A failure that came back passing on a re-sample is noise, not a breach,
+    // and a newly failing case counts only if it also missed the night before.
+    const runFailed = counted.filter(
+      (id) =>
+        !grouped.get(id)!.every((s) => s.passed) &&
+        !contradictedByConfirmation(report, id) &&
+        (wasFailing.has(id) || !repeatOnly || missedLastNight(report, id)),
+    );
 
     if (runFailed.length > baselineFailed.length) {
-      const wasFailing = new Set(baselineFailed);
       breaches.push({
         category,
         baselineFailed: baselineFailed.length,
@@ -524,7 +643,12 @@ export function isBaselineStale(report: RunReport, baseline: RunReport | undefin
   );
 }
 
-export function newRegressions(report: RunReport, baseline: RunReport | undefined): string[] {
+export function newRegressions(
+  report: RunReport,
+  baseline: RunReport | undefined,
+  /** Count a regression only if it also missed on the previous nightly. */
+  repeatOnly = true,
+): string[] {
   if (isBaselineStale(report, baseline)) return [];
   const grouped = byCase(report.outcomes);
   const baselineGrouped = byCase(baseline?.outcomes ?? []);
@@ -535,21 +659,26 @@ export function newRegressions(report: RunReport, baseline: RunReport | undefine
   const nowFailing = [...grouped.entries()].filter(([, s]) => s.some((o) => !o.passed)).map(([id]) => id);
 
   return nowFailing.filter(
-    (id) => baselinePassing.has(id) && !(id in report.expectedFailures) && !contradictedByConfirmation(report, id),
+    (id) =>
+      baselinePassing.has(id) &&
+      !(id in report.expectedFailures) &&
+      !contradictedByConfirmation(report, id) &&
+      (!repeatOnly || missedLastNight(report, id)),
   );
 }
 
 /**
  * Every case that would block this run on its main pass alone: the ones worth
  * paying for a re-sample before the build goes red. Errors are not in here --
- * an errored case has no verdict to confirm, and it blocks on its own.
+ * an errored case has no verdict to confirm, and it blocks on its own. Nor are
+ * known failures that passed (they no longer block) or one-night misses (they
+ * cannot block), so the re-sample quota goes only where it decides something.
  */
 export function confirmationCandidates(report: RunReport, baseline: RunReport | undefined): string[] {
   return [
     ...new Set([
       ...newRegressions(report, baseline),
       ...categoryFloorBreaches(report, baseline).flatMap((b) => b.newlyFailing),
-      ...nowPassingExpectedFailures(report),
     ]),
   ].sort();
 }

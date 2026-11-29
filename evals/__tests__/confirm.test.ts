@@ -115,11 +115,11 @@ describe('confirmation re-samples', () => {
     expect(nowPassingExpectedFailures(run)).toEqual(['c']);
   });
 
-  it('lists every blocking reason once as a candidate', () => {
+  it('re-samples only cases that can block, not a known failure that passed', () => {
     const run = report([outcome('a', false), outcome('b', true), outcome('c', true)], {
       expectedFailures: { c: known },
     });
-    expect(confirmationCandidates(run, baseline)).toEqual(['a', 'c']);
+    expect(confirmationCandidates(run, baseline)).toEqual(['a']);
   });
 });
 

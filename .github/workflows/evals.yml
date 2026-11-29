@@ -76,6 +76,8 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+      # To download the previous nightly's eval-results artifact.
+      actions: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -99,23 +101,57 @@ jobs:
             echo "available=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # The most recent finished nightly on main, so a miss blocks only if it
+      # also missed there (see missedLastNight in evals/src/report.ts). Best
+      # effort: with no usable artifact the step leaves `path` empty and every
+      # miss counts, as it did before the rule.
+      - name: Fetch the previous nightly's results
+        id: previous
+        if: steps.key.outputs.available == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          # Newest first. A cancelled or key-less nightly has no artifact, so
+          # look back a few runs rather than give up on the first.
+          for run_id in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow evals.yml --branch main \
+            --event schedule --status completed --limit 3 --json databaseId --jq '.[].databaseId'); do
+            rm -rf "$RUNNER_TEMP/previous"
+            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" -n eval-results -D "$RUNNER_TEMP/previous" || continue
+            file=$(ls "$RUNNER_TEMP"/previous/*.json 2>/dev/null | sort | tail -n 1)
+            if [ -n "$file" ]; then
+              echo "Previous nightly: run $run_id, $(basename "$file")"
+              echo "path=$file" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::notice::No previous nightly results found — every miss counts tonight."
+        continue-on-error: true
+
       - name: Run judged suite
         id: eval
         if: steps.key.outputs.available == 'true'
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          PREVIOUS_RESULTS: ${{ steps.previous.outputs.path }}
         shell: bash
         run: |
           # pipefail is NOT on by default in Actions' bash, and without it `tee`
           # supplies the exit code — which would silently turn every regression
           # into a green check.
           set -o pipefail
-          # --confirm=2: gpt-oss and its judge are not deterministic at
+          # --confirm=1: gpt-oss and its judge are not deterministic at
           # temperature 0, so a single fresh sample flips ~10 cases a night
           # against the baseline with nothing changed. Each case that would
-          # block is re-sampled twice and blocks only if neither re-sample
-          # comes back the other way. Extra quota scales with the flips.
-          npm run eval -- --concurrency=1 --summary --confirm=2 | tee eval-summary.md
+          # block is re-sampled once and blocks only if the re-sample agrees.
+          # Not 2: on 2026-11-23 a cold run plus 28 re-samples ran
+          # gpt-oss-20b into its 200,000 tokens-per-day cap.
+          # --previous: a re-sample the same night is not enough, because a
+          # bad night is bad for the re-sample too. A miss blocks only if it
+          # also missed on the previous nightly.
+          previous=()
+          if [ -n "${PREVIOUS_RESULTS}" ]; then previous=(--previous="${PREVIOUS_RESULTS}"); fi
+          npm run eval -- --concurrency=1 --summary --confirm=1 "${previous[@]}" | tee eval-summary.md
         continue-on-error: true
 
       - name: Build PR comment
@@ -173,11 +209,12 @@ jobs:
           path: evals/results/
           retention-days: 30
 
-      # `npm run eval` exits non-zero on a new regression, an errored case, a
-      # category over its baseline failure count, or an expected failure that
-      # has started PASSING (a stale entry in evals/expected_failures.json).
-      # Never on a failure that is tracked and still failing, and never when
-      # the baseline is stale — then the diff is suppressed and says so.
+      # `npm run eval` exits non-zero on a new regression, an errored case, or
+      # a category over its baseline failure count, counting a newly failing
+      # case only if it also missed on the previous nightly. Never on a failure
+      # that is tracked in evals/expected_failures.json, never on a tracked case
+      # that PASSED (that is reported, not blocking), and never when the
+      # baseline is stale — then the diff is suppressed and says so.
       - name: Fail on new regressions
         if: steps.eval.outcome == 'failure'
         run: |
