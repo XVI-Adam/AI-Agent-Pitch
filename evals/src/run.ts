@@ -7,6 +7,7 @@ import { filterCases, loadCases, loadJobDescription } from './cases.ts';
 import { loadLedger } from './facts.ts';
 import { complete, DEFAULT_JUDGE_MODEL, DEFAULT_MODEL, MODEL_REASONING, mapWithConcurrency } from './groq.ts';
 import { promptHash } from './promptHash.ts';
+import { caseFingerprint, graderHash } from './caseFingerprint.ts';
 import { gradeFactsConsistency, runDeterministicGraders } from './graders/index.ts';
 import { runJudge } from './graders/judge.ts';
 import { loadExpectedFailures } from './expectedFailures.ts';
@@ -104,6 +105,14 @@ function resolveApiKey(): string {
 }
 
 /** The question text a case presents, for reporting and for the judge. */
+/** See caseFingerprint.ts: lets the next nightly skip comparing a case that changed. */
+function fingerprintsFor(cases: EvalCase[]): Record<string, string> {
+  const graders = graderHash();
+  return Object.fromEntries(
+    cases.map((c) => [c.id, caseFingerprint(c, c.surface === 'fit' ? loadJobDescription(c.jd_file!) : '', graders)]),
+  );
+}
+
 function questionOf(evalCase: EvalCase): string {
   if (evalCase.question) return evalCase.question;
   if (evalCase.turns) return evalCase.turns.map((t, i) => `[turn ${i + 1}] ${t.user}`).join('\n');
@@ -294,6 +303,7 @@ async function main(): Promise<void> {
     outcomes,
     errors,
     expectedFailures,
+    fingerprints: fingerprintsFor(selected),
   };
 
   // Before the confirmation pass, so re-samples are spent only on misses that

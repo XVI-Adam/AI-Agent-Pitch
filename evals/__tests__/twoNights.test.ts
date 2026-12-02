@@ -162,3 +162,53 @@ describe('known failures', () => {
     expect(categoryFloorBreaches(other, listedFailingAtBaseline).map((b) => b.newlyFailing)).toEqual([['n']]);
   });
 });
+
+// Two gaps an automated review found in the rule above, after it merged.
+describe('what last night can vouch for', () => {
+  it('treats a case that errored last night as a miss, so a fail the next night blocks', () => {
+    const erroredNight = report([outcome('b', true), outcome('c', false)], {
+      errors: [{ id: 'a', message: 'TRUNCATED at max_tokens' }],
+    });
+    const previous = summarizeAsPreviousNight(erroredNight);
+    expect(previous.missed).toContain('a');
+    const run = report([outcome('a', false), outcome('b', true), outcome('c', false)], { previous });
+    expect(newRegressions(run, baseline)).toEqual(['a']);
+  });
+
+  it('counts every miss on a case whose definition or graders changed since last night', () => {
+    const before = { a: 'old', b: 'same', c: 'same' };
+    const after = { a: 'new', b: 'same', c: 'same' };
+    const run = report([outcome('a', false), outcome('b', false), outcome('c', false)], {
+      fingerprints: after,
+      previous: lastNight([], { fingerprints: before }),
+    });
+    expect(missedLastNight(run, 'a')).toBe(true);
+    expect(missedLastNight(run, 'b')).toBe(false);
+    expect(newRegressions(run, baseline)).toEqual(['a']);
+    expect(oneNightOnly(run, baseline)).toEqual(['b']);
+  });
+
+  it('counts every miss on a case last night has no fingerprint for (new, filtered out or errored)', () => {
+    const erroredNight = report([outcome('b', true)], {
+      fingerprints: { a: 'x', b: 'y' },
+      errors: [{ id: 'a', message: 'boom' }],
+    });
+    const previous = summarizeAsPreviousNight(erroredNight);
+    expect(previous.fingerprints).toEqual({ b: 'y' });
+    const run = report([outcome('a', false), outcome('b', true), outcome('d', false)], {
+      fingerprints: { a: 'x', b: 'y', d: 'z' },
+      previous,
+    });
+    expect(missedLastNight(run, 'a')).toBe(true);
+    expect(missedLastNight(run, 'd')).toBe(true);
+  });
+
+  it('compares by id alone against a report written before fingerprints existed', () => {
+    const run = report([outcome('a', false), outcome('b', true), outcome('c', false)], {
+      fingerprints: { a: 'x', b: 'y', c: 'z' },
+      previous: lastNight([]),
+    });
+    expect(newRegressions(run, baseline)).toEqual([]);
+    expect(oneNightOnly(run, baseline)).toEqual(['a']);
+  });
+});
