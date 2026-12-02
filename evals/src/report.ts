@@ -53,6 +53,12 @@ export interface RunReport {
    * blocks only when it also happened the night before. See `missedLastNight`.
    */
   previous?: PreviousNight;
+  /**
+   * Per-case fingerprint of what was measured: the case as written, its JD and
+   * the grader code (see caseFingerprint.ts). Lets the next nightly tell a
+   * case it can compare against from one that changed under it.
+   */
+  fingerprints?: Record<string, string>;
 }
 
 /** The part of one nightly's report the next nightly needs. */
@@ -61,8 +67,16 @@ export interface PreviousNight {
   promptHash?: string;
   model: string;
   judgeModel?: string;
-  /** Cases that missed that night: see `missedCases`. */
+  /**
+   * Cases that missed that night (see `missedCases`), plus cases that errored:
+   * a case with no verdict cannot vouch that it passed.
+   */
   missed: string[];
+  /**
+   * Fingerprints of the cases that got a verdict that night. Absent on reports
+   * written before 2026-12-02, which then compare by id alone.
+   */
+  fingerprints?: Record<string, string>;
 }
 
 const pct = (n: number, d: number) => (d === 0 ? '—' : `${Math.round((n / d) * 100)}%`);
@@ -124,12 +138,17 @@ export function missedCases(report: RunReport): string[] {
 }
 
 export function summarizeAsPreviousNight(report: RunReport): PreviousNight {
+  const errored = report.errors.map((e) => e.id);
+  const graded = new Set(report.outcomes.map((o) => o.id).filter((id) => !errored.includes(id)));
   return {
     timestamp: report.timestamp,
     promptHash: report.promptHash,
     model: report.model,
     judgeModel: report.judgeModel,
-    missed: missedCases(report),
+    missed: [...new Set([...missedCases(report), ...errored])].sort(),
+    fingerprints: report.fingerprints
+      ? Object.fromEntries(Object.entries(report.fingerprints).filter(([id]) => graded.has(id)))
+      : undefined,
   };
 }
 
@@ -148,7 +167,11 @@ export function summarizeAsPreviousNight(report: RunReport): PreviousNight {
  * nights running cut them from six red nights to two.
  *
  * A changed prompt, ledger, model or judge makes the previous night a
- * different measurement, so it cannot vouch for or against anything.
+ * different measurement, so it cannot vouch for or against anything. The same
+ * goes for one case whose definition, JD or grader code changed, or that got
+ * no verdict last night (errored, filtered out, or new): its fingerprint does
+ * not match, so its miss counts. A case that errored last night is also in
+ * `missed`, for reports that carry no fingerprints.
  */
 export function missedLastNight(report: RunReport, id: string): boolean {
   const previous = report.previous;
@@ -158,6 +181,9 @@ export function missedLastNight(report: RunReport, id: string): boolean {
     previous.model !== report.model ||
     previous.judgeModel !== report.judgeModel
   ) {
+    return true;
+  }
+  if (previous.fingerprints && report.fingerprints && previous.fingerprints[id] !== report.fingerprints[id]) {
     return true;
   }
   return previous.missed.includes(id);

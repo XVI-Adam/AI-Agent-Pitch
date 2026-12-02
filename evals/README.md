@@ -535,6 +535,14 @@ that measured a different prompt, ledger, model or judge, every miss counts as
 before. Replayed over those six nights, this and the known-failure changes
 above cut six red nights to two.
 
+The same holds case by case. Each report records a fingerprint per case: the
+case as written, its JD, and the grader code (`evals/src/graders/` plus the
+text-matching helpers). A case whose fingerprint differs from last night's, or
+that had no verdict last night (it errored, was filtered out, or is new),
+counts every miss. So does a case that errored last night, since it cannot
+vouch that it passed. That keeps a PR that edits a case or a grader from being
+measured against main's nightly of the old version.
+
 A fit case whose generation spends the whole `max_tokens` ceiling on reasoning
 (`TRUNCATED at max_tokens`) is retried once with a fresh sample before it
 counts as an error; `jd-004` and `jd-003` each hit this once that week.
